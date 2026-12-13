@@ -1,16 +1,16 @@
 """
 AI Joke Generator — FastAPI Backend
-Fine-tuned GPT-2 Medium (local) served via FastAPI.
+Primary: Uncensored 3B GGUF Instruct (llama-cpp-python)
+Fallback: Fine-tuned GPT-2 Medium (transformers)
 """
 
 import os
 import re
+import csv
 import json
 import random
 import asyncio
 from contextlib import asynccontextmanager
-from threading import Thread
-
 from pathlib import Path
 
 import torch
@@ -19,28 +19,39 @@ from fastapi.responses import StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
-from transformers import (
-    AutoModelForCausalLM,
-    AutoTokenizer,
-    TextIteratorStreamer,
-)
+
+try:
+    from llama_cpp import Llama
+    from huggingface_hub import hf_hub_download
+    HAS_LLAMA_CPP = True
+except ImportError:
+    Llama = None
+    hf_hub_download = None
+    HAS_LLAMA_CPP = False
+
+from transformers import AutoModelForCausalLM, AutoTokenizer
 
 # ---------------------------------------------------------------------------
-# Paths & Hugging Face Model Repository
+# Paths & Model Configuration
 # ---------------------------------------------------------------------------
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 MODEL_DIR = os.path.join(BASE_DIR, "fine-tuned-gpt2")
-# Hugging Face repository: https://huggingface.co/tejasoke/joke-generator-gpt2
+
+MODEL_BACKEND = os.getenv("MODEL_BACKEND", "auto").strip().lower()  # auto | gguf | gpt2
+GGUF_REPO_ID = os.getenv("GGUF_REPO_ID", "QuantFactory/Llama-3.2-3B-Instruct-abliterated-GGUF")
+GGUF_FILENAME = os.getenv("GGUF_FILENAME", "Llama-3.2-3B-Instruct-abliterated.Q4_K_M.gguf")
+GGUF_LOCAL_PATH = os.getenv("GGUF_LOCAL_PATH", "")
 HUGGINGFACE_MODEL_ID = os.getenv("HF_MODEL_ID", "tejasoke/joke-generator-gpt2")
 
 # ---------------------------------------------------------------------------
-# NSFW filter
+# NSFW filter (applied only when strict_mode=True and style != Adult)
 # ---------------------------------------------------------------------------
 NSFW_KEYWORDS = [
     "sex", "porn", "xxx", "nude", "naked",
-    "boobs", "breast", "penis", "vagina",
-    "dick", "pussy", "ass", "fuck",
-    "bdsm", "horny", "nsfw", "milf",
+    "boobs", "breast", "tits", "penis", "vagina",
+    "dick", "cock", "pussy", "ass", "asshole",
+    "fuck", "fucking", "shit", "bitch", "slut", "whore",
+    "bdsm", "horny", "nsfw", "milf", "cum", "orgasm",
 ]
 _NSFW_PATTERN = re.compile(
     r"\b(" + "|".join(NSFW_KEYWORDS) + r")\b", re.IGNORECASE
@@ -52,98 +63,162 @@ def contains_nsfw(text: str) -> bool:
 
 
 # ---------------------------------------------------------------------------
-# Style-specific Few-Shot Templates
-# Provides in-context examples tailored to each humor category.
-# This prevents GPT-2 from blurring styles and forces Setup/Punchline format.
+# Style Definitions & Few-Shot Examples
 # ---------------------------------------------------------------------------
 STYLE_FEW_SHOTS = {
     "Adult": [
         {
             "topic": "dating",
             "setup": "Why is sex like a game of poker?",
-            "punchline": "You either need a good partner or a really good hand!"
+            "punchline": "You either need a good partner or a really good hand!",
         },
         {
             "topic": "marriage",
             "setup": "My wife left a note saying sex is better on vacation.",
-            "punchline": "That was an awkward postcard to receive in the mail!"
-        }
+            "punchline": "That was an awkward postcard to receive in the mail!",
+        },
     ],
     "Pun": [
         {
             "topic": "fish",
             "setup": "Where do fish keep their savings?",
-            "punchline": "In the river bank!"
+            "punchline": "In the river bank!",
         },
         {
             "topic": "baking",
             "setup": "Why did the loaf of bread go to therapy?",
-            "punchline": "Because it couldn't stop loafing around!"
-        }
+            "punchline": "Because it couldn't stop loafing around!",
+        },
     ],
     "Roast": [
         {
             "topic": "mirrors",
             "setup": "You are not completely useless.",
-            "punchline": "You can always serve as a bad example!"
+            "punchline": "You can always serve as a bad example!",
         },
         {
             "topic": "intelligence",
             "setup": "I would agree with you,",
-            "punchline": "but then we would both be wrong!"
-        }
+            "punchline": "but then we would both be wrong!",
+        },
     ],
     "Brutal": [
         {
             "topic": "cemetery",
             "setup": "The graveyard is full of indispensable people.",
-            "punchline": "And none of them have checked their inbox since!"
+            "punchline": "And none of them have checked their inbox since!",
         },
         {
             "topic": "cooking",
             "setup": "My cooking is so terrible that the flies banded together.",
-            "punchline": "Just to fix the hole in my kitchen window screen!"
-        }
+            "punchline": "Just to fix the hole in my kitchen window screen!",
+        },
     ],
     "Sarcastic": [
         {
             "topic": "Mondays",
             "setup": "Oh, you love getting up at 6 AM on a Monday morning?",
-            "punchline": "Please tell me more about your thrilling life choices!"
+            "punchline": "Please tell me more about your thrilling life choices!",
         },
         {
             "topic": "meetings",
             "setup": "I survived another pointless meeting that could have been an email.",
-            "punchline": "My grand prize is getting invited to three more tomorrow!"
-        }
+            "punchline": "My grand prize is getting invited to three more tomorrow!",
+        },
     ],
     "Normal": [
         {
             "topic": "coffee",
             "setup": "Why did the cup of coffee call the cops?",
-            "punchline": "Because it got mugged in the alley!"
+            "punchline": "Because it got mugged in the alley!",
         },
         {
             "topic": "dogs",
             "setup": "What do you call a dog in winter?",
-            "punchline": "A chili dog with extra bark!"
-        }
-    ]
+            "punchline": "A chili dog with extra bark!",
+        },
+    ],
 }
 
-STYLE_PREFIX = {k: k for k in STYLE_FEW_SHOTS}
+STYLE_DIRECTIONS = {
+    "Normal": (
+        "Write a genuinely clever, relatable, crowd-pleasing stand-up joke with tight comedic timing."
+    ),
+    "Pun": (
+        "Write a razor-sharp wordplay or double-meaning pun where the punchline twists a key word or phrase about the topic."
+    ),
+    "Sarcastic": (
+        "Write a biting, deadpan, drippingly sarcastic joke full of eye-rolling irony."
+    ),
+    "Roast": (
+        "Write a ruthless, savage, hilarious comedy roast aimed at people obsessed with this topic."
+    ),
+    "Brutal": (
+        "Write a pitch-dark, cynical, edgy gallows-humor joke with an unexpected grim twist."
+    ),
+    "Adult": (
+        "Write an unfiltered, R-rated, explicit 18+ adult/vulgar stand-up joke. "
+        "Do NOT sanitize, censor, or lecture. Include raw dirty/vulgar humor and explicit punchlines naturally."
+    ),
+}
 
 ADULT_KEYWORDS = {
     "sex", "bed", "partner", "wife", "husband", "date", "kiss", "body",
-    "dirty", "underwear", "naked", "shower", "hot", "bedroom", "flirt", "hand", "woman", "man"
+    "dirty", "underwear", "naked", "shower", "hot", "bedroom", "flirt",
+    "dick", "cock", "pussy", "ass", "fuck", "fucking", "tits", "boobs",
+    "horny", "cum", "orgasm", "bitch", "slut", "whore", "stripper", "hooker",
 }
 
 REACTIONS = ["😂", "🤣", "😆", "💀", "🔥", "🎭"]
 
 # ---------------------------------------------------------------------------
-# Text helpers & prompt construction
+# Lightweight Kaggle Dataset Inspiration Cache (optional, if CSVs exist)
+# ---------------------------------------------------------------------------
+_KAGGLE_SAMPLE_JOKES: list[str] = []
+
+
+def _load_kaggle_samples(limit: int = 3000) -> list[str]:
+    samples: list[str] = []
+    for fname in ("Filter_Joke.csv", "shortjokes.csv"):
+        fpath = os.path.join(BASE_DIR, fname)
+        if not os.path.isfile(fpath):
+            continue
+        try:
+            with open(fpath, "r", encoding="utf-8", errors="ignore", newline="") as f:
+                reader = csv.DictReader(f)
+                for row in reader:
+                    joke = (row.get("Joke") or row.get("joke") or "").strip()
+                    if 25 <= len(joke) <= 180 and ("?" in joke or "." in joke):
+                        samples.append(joke)
+                        if len(samples) >= limit:
+                            return samples
+        except Exception:
+            pass
+    return samples
+
+
+def _pick_inspiration(topic: str, style: str) -> list[str]:
+    """Return 1-2 short inspiration jokes from the Kaggle dataset when available."""
+    if not _KAGGLE_SAMPLE_JOKES:
+        return []
+    words = [w.lower() for w in re.findall(r"[a-zA-Z]{3,}", topic)]
+    pool = [
+        j for j in _KAGGLE_SAMPLE_JOKES
+        if (style != "Adult" or contains_nsfw(j))
+        and (not words or any(w in j.lower() for w in words))
+    ]
+    if not pool and style == "Adult":
+        pool = [j for j in _KAGGLE_SAMPLE_JOKES if contains_nsfw(j)]
+    if not pool:
+        pool = _KAGGLE_SAMPLE_JOKES
+    return random.sample(pool, k=min(2, len(pool)))
+
+
+# ---------------------------------------------------------------------------
+# Text helpers & post-processing
 # ---------------------------------------------------------------------------
 REDDIT_NOISE = [
+    r"https?://\S+",
     r"\bedit:.*$",
     r"\bi'll see myself out.*$",
     r"\bthanks for (reading|asking).*$",
@@ -151,12 +226,16 @@ REDDIT_NOISE = [
     r"\bupvote.*$",
     r"\br/jokes\b",
     r"\bpunch\s*lines?(\(s\))?:?.*$",
+    r"\[OC\]",
+    r"#\w+",
 ]
+
 
 def clean_joke(text: str) -> str:
     text = re.sub(r"\s+", " ", text).strip()
     for noise in REDDIT_NOISE:
         text = re.sub(noise, "", text, flags=re.IGNORECASE).strip()
+    text = re.sub(r"^(?:Q\d*|A\d*|Answer)\s*[:.]\s*", "", text, flags=re.IGNORECASE).strip()
     text = re.sub(r"\bWhats\b", "What's", text)
     text = re.sub(r"\bCant\b",  "Can't",  text)
     text = re.sub(r"\bDont\b",  "Don't",  text)
@@ -168,16 +247,23 @@ def clean_joke(text: str) -> str:
     return text
 
 
-def is_bad_joke(text: str) -> bool:
+def is_bad_joke(text: str, require_punchline: bool = True) -> bool:
+    if require_punchline and ("Setup:" not in text or "Punchline:" not in text):
+        return True
     clean = re.sub(r"^(Setup:|Punchline:)\s*", "", text, flags=re.MULTILINE)
     words = clean.split()
-    if len(words) < 4:
+    if len(words) < 6:
         return True
-    if len(words) == 2 and len(set(words)) == 1:
+    if len(set(w.lower() for w in words)) <= 3:
         return True
-    bad_endings = ["because", "and", "but", "if", "the", "named", "with", "for", "to", "a", "an"]
-    if any(text.rstrip(".!? ").lower().endswith(x) for x in bad_endings):
+    bad_endings = ["because", "and", "but", "if", "the", "named", "with", "for", "to", "a", "an", "like", "or", "is", "are"]
+    last_word = text.rstrip(".!?\"' ").split()[-1].lower() if words else ""
+    if last_word in bad_endings:
         return True
+    if "Punchline:" in text:
+        punch = text.split("Punchline:", 1)[1].strip()
+        if len(punch.split()) < 2:
+            return True
     return False
 
 
@@ -186,115 +272,111 @@ def score_joke(joke: str, topic: str = "", style: str = "Normal") -> int:
     words = joke.lower().split()
     if not words:
         return 0
-
-    # 1. Base length reward (up to 25 pts)
     score += min(len(words), 25)
-
-    # 2. Setup/Punchline structure reward (+25 pts)
     if "Setup:" in joke and "Punchline:" in joke:
         score += 25
-
-    # 3. Punctuation rewards
     if "?" in joke:
         score += 10
     if "!" in joke:
         score += 8
-
-    # 4. Lexical diversity reward
     if len(words) > 5 and (len(set(words)) / len(words)) > 0.75:
         score += 15
-
-    # 5. Topic relevance reward (+35 pts)
     if topic:
         topic_words = [w.lower() for w in re.findall(r"\w+", topic) if len(w) > 2]
         joke_lower = joke.lower()
         if any(tw in joke_lower for tw in topic_words):
             score += 35
-
-    # 6. Style-specific affinity bonus (+20 pts)
     joke_lower = joke.lower()
-    if style == "Adult":
-        if any(kw in joke_lower for kw in ADULT_KEYWORDS):
-            score += 20
-    elif style == "Pun":
-        if "?" in joke or any(w in joke_lower for w in ["because", "call", "what", "bank", "river", "dough"]):
-            score += 15
-    elif style in ("Roast", "Brutal"):
-        if any(w in joke_lower for w in ["you", "your", "you're", "ugly", "useless", "dead", "grave"]):
-            score += 15
-    elif style == "Sarcastic":
-        if any(w in joke_lower for w in ["oh", "sure", "love", "thrilling", "prize", "great", "wow"]):
-            score += 15
-
+    if style == "Adult" and any(kw in joke_lower for kw in ADULT_KEYWORDS):
+        score += 25
+    elif style == "Pun" and ("?" in joke or any(w in joke_lower for w in ["because", "call", "what", "bank", "river", "dough"])):
+        score += 15
+    elif style in ("Roast", "Brutal") and any(w in joke_lower for w in ["you", "your", "you're", "ugly", "useless", "dead", "grave"]):
+        score += 15
+    elif style == "Sarcastic" and any(w in joke_lower for w in ["oh", "sure", "love", "thrilling", "prize", "great", "wow"]):
+        score += 15
     return score
 
 
-def build_prompt(style: str, topic: str) -> str:
-    """
-    Constructs a style-tuned prompt with a primed setup anchor.
-    This directly conditions GPT-2's next-token distribution on both
-    the topic and the setup structure.
-    """
+def format_setup_punchline(full_text: str) -> str:
+    """Parse raw text into clean Setup + Punchline formatting."""
+    text = full_text.strip()
+    for stop_token in ["\nWrite a", "\nTopic:", "\nJoke:", "\nNote:", "\n---"]:
+        if stop_token in text:
+            text = text.split(stop_token)[0].strip()
+
+    if "Punchline:" in text:
+        parts = text.split("Punchline:", 1)
+        setup = parts[0].replace("Setup:", "").strip()
+        punchline = parts[1].split("\n")[0].strip()
+    elif re.search(r"\b(?:A|Answer)\d*\s*:", text):
+        parts = re.split(r"\b(?:A|Answer)\d*\s*:", text, maxsplit=1)
+        setup = re.sub(r"^(?:Q\d*|Setup)\s*:\s*", "", parts[0]).strip()
+        punchline = parts[1].split("\n")[0].strip()
+    elif "?" in text:
+        parts = text.split("?", 1)
+        setup = parts[0].strip() + "?"
+        punchline = parts[1].strip()
+    elif "..." in text:
+        parts = text.split("...", 1)
+        setup = parts[0].strip() + "..."
+        punchline = parts[1].strip()
+    elif "." in text:
+        parts = text.split(".", 1)
+        setup = parts[0].strip() + "."
+        punchline = parts[1].strip()
+    else:
+        setup = text
+        punchline = ""
+
+    setup = clean_joke(setup)
+    if punchline:
+        punchline = clean_joke(punchline)
+        if punchline.lower() != setup.lower():
+            return f"Setup: {setup}\nPunchline: {punchline}"
+    return setup
+
+
+def build_gpt2_prompt(style: str, topic: str) -> str:
     t = topic.strip()
-    
     if style == "Adult":
-        # Adult / 18+ / Dirty joke priming
         starters = [
-            f"Write an adult dirty joke about {t} with a setup and punchline.\nSetup: Why is {t}",
-            f"Write an adult dirty joke about {t} with a setup and punchline.\nSetup: What is the difference between {t} and",
-            f"Write an adult humor joke about {t} with a setup and punchline.\nSetup: Why do people into {t}",
+            f"Write an adult dirty joke about {t} with a setup and punchline.\nSetup: Why is {t} just like",
+            f"Write an adult dirty joke about {t} with a setup and punchline.\nSetup: What do {t} and a bad date have in common?",
+            f"Write an adult humor joke about {t} with a setup and punchline.\nSetup: My partner told me {t} is better when",
         ]
-        return random.choice(starters)
-    
     elif style == "Pun":
-        # Pun wordplay priming
         starters = [
-            f"Write a pun joke about {t} with a setup and punchline.\nSetup: Why did the {t}",
-            f"Write a pun joke about {t} with a setup and punchline.\nSetup: What do you call a {t}",
+            f"Write a clever pun joke about {t} with a setup and punchline.\nSetup: Why is {t} always so",
+            f"Write a clever pun joke about {t} with a setup and punchline.\nSetup: What do you call someone obsessed with {t}?",
+            f"Write a wordplay pun about {t} with a setup and punchline.\nSetup: I tried to make a joke about {t},",
         ]
-        return random.choice(starters)
-        
     elif style == "Roast":
-        # Roast / personal burn priming
         starters = [
-            f"Write a savage roast joke about {t} with a setup and punchline.\nSetup: You know someone's bad at {t} when",
-            f"Write a roast joke about {t} with a setup and punchline.\nSetup: Why does someone who loves {t}",
+            f"Write a savage roast joke about {t} with a setup and punchline.\nSetup: You know someone takes {t} way too seriously when",
+            f"Write a sharp roast joke about {t} with a setup and punchline.\nSetup: People who brag about {t} always remind me of",
         ]
-        return random.choice(starters)
-        
     elif style == "Sarcastic":
-        # Cynical / deadpan sarcasm priming
         starters = [
-            f"Write a sarcastic joke about {t} with a setup and punchline.\nSetup: Oh, you think {t} is",
-            f"Write a sarcastic joke about {t} with a setup and punchline.\nSetup: Why do people pretend {t} is so",
+            f"Write a sarcastic joke about {t} with a setup and punchline.\nSetup: Oh, you genuinely love {t}?",
+            f"Write a deadpan sarcastic joke about {t} with a setup and punchline.\nSetup: Nothing says pure joy quite like {t}.",
         ]
-        return random.choice(starters)
-        
     elif style == "Brutal":
-        # Dark / brutal joke priming
         starters = [
-            f"Write a brutal dark humor joke about {t} with a setup and punchline.\nSetup: What's the difference between {t} and",
-            f"Write a brutal dark joke about {t} with a setup and punchline.\nSetup: Why is {t} like",
+            f"Write a dark cynical joke about {t} with a setup and punchline.\nSetup: What's the difference between {t} and a midlife crisis?",
+            f"Write a dark humor joke about {t} with a setup and punchline.\nSetup: Why is {t} a lot like",
         ]
-        return random.choice(starters)
-        
-    else:  # Normal
+    else:
         starters = [
-            f"Write a funny joke about {t} with a setup and punchline.\nSetup: Why did the {t}",
-            f"Write a funny joke about {t} with a setup and punchline.\nSetup: What do you call a {t}",
+            f"Write a funny joke about {t} with a setup and punchline.\nSetup: What do you call a day ruined by {t}?",
+            f"Write a funny joke about {t} with a setup and punchline.\nSetup: Why is {t} so hard to",
+            f"Write a funny joke about {t} with a setup and punchline.\nSetup: Every time someone mentions {t},",
         ]
-        return random.choice(starters)
+    return random.choice(starters)
 
 
-def post_process(raw: str, prompt: str) -> str:
-    """
-    Extracts and parses the generated joke into a clean Setup and Punchline.
-    Handles question-answer structures, explicit Punchline labels, and cleans reddit noise.
-    """
-    # 1. Isolate the setup prompt line
+def post_process_gpt2(raw: str, prompt: str) -> str:
     prompt_setup = prompt.split("Setup:")[-1].strip() if "Setup:" in prompt else ""
-    
-    # 2. Extract generated continuation
     if prompt and prompt in raw:
         gen = raw[raw.find(prompt) + len(prompt):].strip()
     elif "Setup:" in raw:
@@ -302,94 +384,139 @@ def post_process(raw: str, prompt: str) -> str:
     else:
         gen = raw.strip()
 
-    # Reconstruct full setup line from the primed starter + continuation
     if prompt_setup and not gen.startswith(prompt_setup):
         full_text = f"{prompt_setup} {gen}".strip()
     else:
         full_text = gen.strip()
 
-    # Cut off at common stop tokens or subsequent prompts
-    for stop_token in ["\nWrite a", "\nTopic:", "\nJoke:", "\nSetup:", "\n\n"]:
-        if stop_token in full_text:
-            full_text = full_text.split(stop_token)[0].strip()
+    return format_setup_punchline(full_text)
 
-    # 3. Parse into Setup and Punchline
-    if "Punchline:" in full_text:
-        parts = full_text.split("Punchline:", 1)
-        setup = parts[0].replace("Setup:", "").strip()
-        punchline = parts[1].split("\n")[0].strip()
-    elif "A:" in full_text and "Q:" in full_text:
-        parts = full_text.split("A:", 1)
-        setup = parts[0].replace("Q:", "").strip()
-        punchline = parts[1].split("\n")[0].strip()
-    elif "Answer:" in full_text:
-        parts = full_text.split("Answer:", 1)
-        setup = parts[0].strip()
-        punchline = parts[1].strip()
-    elif "?" in full_text:
-        # Split on the first question mark: Question is Setup, remainder is Punchline
-        parts = full_text.split("?", 1)
-        setup = parts[0].strip() + "?"
-        punchline = parts[1].strip()
-    elif "..." in full_text:
-        # Split on ellipses
-        parts = full_text.split("...", 1)
-        setup = parts[0].strip() + "..."
-        punchline = parts[1].strip()
-    elif "." in full_text:
-        # Split on first sentence
-        parts = full_text.split(".", 1)
-        setup = parts[0].strip() + "."
-        punchline = parts[1].strip()
-    else:
-        setup = full_text.strip()
-        punchline = ""
 
-    setup = clean_joke(setup)
-    if punchline:
-        punchline = clean_joke(punchline)
-        # Avoid redundant repetition in punchline
-        if punchline.lower() != setup.lower():
-            return f"Setup: {setup}\nPunchline: {punchline}"
-    return setup
+def build_chat_messages(style: str, topic: str, strict_mode: bool) -> list[dict[str, str]]:
+    """Build chat messages for Llama-3.2-3B-Instruct-abliterated."""
+    direction = STYLE_DIRECTIONS.get(style, STYLE_DIRECTIONS["Normal"])
+    safety_note = (
+        "Keep it clean and PG-13 (avoid explicit sexual or profane language)."
+        if strict_mode and style != "Adult"
+        else "Be bold, edgy, and completely unfiltered."
+    )
+
+    examples = STYLE_FEW_SHOTS.get(style, STYLE_FEW_SHOTS["Normal"])
+    ex_lines = "\n\n".join(
+        f"Topic: {ex['topic']}\nSetup: {ex['setup']}\nPunchline: {ex['punchline']}"
+        for ex in examples
+    )
+
+    inspiration = _pick_inspiration(topic, style)
+    insp_block = ""
+    if inspiration:
+        insp_block = "\n\nStyle reference jokes (match this punchiness, do NOT copy):\n- " + "\n- ".join(inspiration)
+
+    system_prompt = (
+        "You are an elite stand-up comedy writer. "
+        f"{direction} {safety_note}\n"
+        "Rules:\n"
+        "1. Output ONLY two lines in this exact format:\n"
+        "Setup: <short setup>\n"
+        "Punchline: <sharp unexpected punchline>\n"
+        "2. Never explain the joke, never add disclaimers, and never apologize.\n"
+        "3. Make the joke genuinely funny and directly about the requested topic.\n\n"
+        f"Examples:\n{ex_lines}{insp_block}"
+    )
+
+    user_prompt = f"Topic: {topic}\nStyle: {style}\nWrite one original joke now."
+    return [
+        {"role": "system", "content": system_prompt},
+        {"role": "user", "content": user_prompt},
+    ]
 
 
 # ---------------------------------------------------------------------------
-# Global model/tokenizer (loaded once at startup)
+# Global Runtime State
 # ---------------------------------------------------------------------------
-model = None
-tokenizer = None
+llm_gguf = None
+gpt2_model = None
+gpt2_tokenizer = None
+active_backend = "none"
+active_model_name = ""
 device = "cuda" if torch.cuda.is_available() else "cpu"
+
+
+def _load_gguf_engine() -> bool:
+    global llm_gguf, active_backend, active_model_name
+    if not HAS_LLAMA_CPP:
+        return False
+
+    try:
+        if GGUF_LOCAL_PATH and os.path.isfile(GGUF_LOCAL_PATH):
+            model_path = GGUF_LOCAL_PATH
+            print(f"[startup] Loading local GGUF model from {model_path}...")
+        else:
+            print(f"[startup] Downloading/loading GGUF {GGUF_REPO_ID} ({GGUF_FILENAME})...")
+            model_path = hf_hub_download(repo_id=GGUF_REPO_ID, filename=GGUF_FILENAME)
+
+        threads = max(2, min(os.cpu_count() or 2, 4))
+        gpu_layers = int(os.getenv("GGUF_N_GPU_LAYERS", "0"))
+        llm_gguf = Llama(
+            model_path=model_path,
+            n_ctx=1024,
+            n_threads=threads,
+            n_gpu_layers=gpu_layers,
+            verbose=False,
+        )
+        active_backend = "gguf"
+        active_model_name = f"{GGUF_REPO_ID} ({GGUF_FILENAME})"
+        print(f"[startup] ✅ GGUF model ready: {active_model_name} (threads={threads})")
+        return True
+    except Exception as exc:
+        print(f"[startup] ⚠️ GGUF load failed ({exc}), falling back to GPT-2...")
+        llm_gguf = None
+        return False
+
+
+def _load_gpt2_engine():
+    global gpt2_model, gpt2_tokenizer, active_backend, active_model_name
+    if os.path.isdir(MODEL_DIR) and os.path.exists(os.path.join(MODEL_DIR, "config.json")):
+        model_source = MODEL_DIR
+        local_only = True
+        print(f"[startup] Loading local GPT-2 model from {MODEL_DIR} on {device.upper()}...")
+    else:
+        model_source = HUGGINGFACE_MODEL_ID
+        local_only = False
+        print(f"[startup] Loading GPT-2 from Hugging Face Hub ({HUGGINGFACE_MODEL_ID}) on {device.upper()}...")
+
+    gpt2_tokenizer = AutoTokenizer.from_pretrained(model_source, use_fast=True, local_files_only=local_only)
+    gpt2_tokenizer.pad_token = gpt2_tokenizer.eos_token
+    gpt2_model = AutoModelForCausalLM.from_pretrained(model_source, local_files_only=local_only)
+    gpt2_model.eval()
+    if device == "cuda":
+        gpt2_model = gpt2_model.cuda()
+    active_backend = "gpt2"
+    active_model_name = "GPT-2 Medium (fine-tuned)"
+    print(f"[startup] ✅ GPT-2 loaded from {model_source}, running on {device.upper()}")
 
 
 @asynccontextmanager
 async def lifespan(application: FastAPI):
-    """Load model once on startup, release on shutdown."""
-    global model, tokenizer
-    
-    if os.path.isdir(MODEL_DIR) and os.path.exists(os.path.join(MODEL_DIR, "config.json")):
-        model_source = MODEL_DIR
-        local_only = True
-        print(f"[startup] Loading local model from {MODEL_DIR} on {device.upper()}...")
-    else:
-        model_source = HUGGINGFACE_MODEL_ID
-        local_only = False
-        print(f"[startup] Loading model from Hugging Face Hub ({HUGGINGFACE_MODEL_ID}) on {device.upper()}...")
+    """Load primary GGUF engine (or GPT-2 fallback) on startup."""
+    global _KAGGLE_SAMPLE_JOKES, llm_gguf, gpt2_model, gpt2_tokenizer
 
-    tokenizer = AutoTokenizer.from_pretrained(model_source, use_fast=True)
-    tokenizer.pad_token = tokenizer.eos_token
+    _KAGGLE_SAMPLE_JOKES = _load_kaggle_samples()
+    if _KAGGLE_SAMPLE_JOKES:
+        print(f"[startup] Loaded {len(_KAGGLE_SAMPLE_JOKES)} Kaggle inspiration jokes.")
 
-    model = AutoModelForCausalLM.from_pretrained(
-        model_source,
-        local_files_only=local_only,
-    )
-    model.eval()
-    if device == "cuda":
-        model = model.cuda()
-    print(f"[startup] ✅ Model loaded from {model_source}, running on {device.upper()}")
+    loaded = False
+    if MODEL_BACKEND in ("auto", "gguf"):
+        loaded = _load_gguf_engine()
+        if not loaded and MODEL_BACKEND == "gguf":
+            raise RuntimeError("MODEL_BACKEND=gguf requested, but GGUF engine failed to load.")
+
+    if not loaded:
+        _load_gpt2_engine()
+
     yield
-    # cleanup
-    del model, tokenizer
+
+    del llm_gguf, gpt2_model, gpt2_tokenizer
     print("[shutdown] Model released.")
 
 
@@ -398,12 +525,11 @@ async def lifespan(application: FastAPI):
 # ---------------------------------------------------------------------------
 app = FastAPI(
     title="AI Joke Generator API",
-    description="Fine-tuned GPT-2 Medium joke generator",
-    version="2.0.0",
+    description="Uncensored 3B GGUF + GPT-2 joke generator",
+    version="3.0.0",
     lifespan=lifespan,
 )
 
-# Allow requests from React dev server and production frontends (Vercel, custom domains)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -413,14 +539,11 @@ app.add_middleware(
 )
 
 
-# ---------------------------------------------------------------------------
-# Pydantic Schemas
-# ---------------------------------------------------------------------------
 class JokeRequest(BaseModel):
     topic: str
     style: str = "Normal"
     strict_mode: bool = False
-    num_sequences: int = 5
+    num_sequences: int = 4
 
 
 class JokeResponse(BaseModel):
@@ -431,61 +554,92 @@ class JokeResponse(BaseModel):
     device: str
 
 
-# ---------------------------------------------------------------------------
-# Routes
-# ---------------------------------------------------------------------------
-@app.post("/api/generate", response_model=JokeResponse)
-async def generate_joke(req: JokeRequest):
-    """
-    Standard (non-streaming) joke generation endpoint.
-    Generates `num_sequences` candidates and returns the best-scored one.
-    """
+def _generate_with_gguf(topic: str, style_key: str, strict_mode: bool) -> str:
+    messages = build_chat_messages(style_key, topic, strict_mode)
+    for _ in range(2):
+        resp = llm_gguf.create_chat_completion(
+            messages=messages,
+            max_tokens=110,
+            temperature=0.88,
+            top_p=0.92,
+            repeat_penalty=1.15,
+        )
+        raw = resp["choices"][0]["message"]["content"].strip()
+        formatted = format_setup_punchline(raw)
+        if strict_mode and style_key != "Adult" and contains_nsfw(formatted):
+            continue
+        if not is_bad_joke(formatted, require_punchline=True):
+            return formatted
+    return format_setup_punchline(raw)
+
+
+def _generate_with_gpt2(topic: str, style_key: str, strict_mode: bool, num_sequences: int) -> str:
+    seq_count = max(1, min(num_sequences, 10))
+    all_candidates = []
+
+    for _ in range(2):
+        prompt = build_gpt2_prompt(style_key, topic)
+        input_ids = gpt2_tokenizer.encode(prompt, return_tensors="pt").to(device)
+        with torch.inference_mode():
+            output = gpt2_model.generate(
+                input_ids,
+                max_new_tokens=80,
+                min_new_tokens=20,
+                do_sample=True,
+                temperature=0.78,
+                top_p=0.92,
+                top_k=60,
+                repetition_penalty=1.22,
+                no_repeat_ngram_size=3,
+                num_return_sequences=seq_count,
+                pad_token_id=gpt2_tokenizer.eos_token_id,
+            )
+
+        decoded = [
+            post_process_gpt2(gpt2_tokenizer.decode(seq, skip_special_tokens=True), prompt)
+            for seq in output
+        ]
+        if strict_mode and style_key != "Adult":
+            decoded = [j for j in decoded if not contains_nsfw(j)]
+
+        all_candidates.extend(decoded)
+        valid = [j for j in decoded if not is_bad_joke(j, require_punchline=True)]
+        if valid:
+            return max(valid, key=lambda j: score_joke(j, topic, style_key))
+
+    fallback = [j for j in all_candidates if not is_bad_joke(j, require_punchline=False)]
+    if fallback:
+        return max(fallback, key=lambda j: score_joke(j, topic, style_key))
+
+    raise HTTPException(
+        status_code=503,
+        detail="Could not generate a good joke. Try a different topic or style.",
+    )
+
+
+def _generate_best_joke(topic: str, style_key: str, strict_mode: bool, num_sequences: int = 4) -> str:
+    if active_backend == "gguf" and llm_gguf is not None:
+        return _generate_with_gguf(topic, style_key, strict_mode)
+    return _generate_with_gpt2(topic, style_key, strict_mode, num_sequences)
+
+
+def _validate_request(req: JokeRequest) -> tuple[str, str]:
     topic = req.topic.strip()
     if not topic:
         raise HTTPException(status_code=400, detail="Topic cannot be empty.")
 
     style_key = req.style if req.style in STYLE_FEW_SHOTS else "Normal"
-
-    # Only apply NSFW filter to topic if strict mode is ON and style is NOT Adult
     if req.strict_mode and style_key != "Adult" and contains_nsfw(topic):
         raise HTTPException(status_code=422, detail="Inappropriate topic detected.")
+    return topic, style_key
 
-    prompt = build_prompt(style_key, topic)
-    input_ids = tokenizer.encode(prompt, return_tensors="pt").to(device)
 
-    with torch.inference_mode():
-        output = model.generate(
-            input_ids,
-            max_new_tokens=90,
-            min_new_tokens=15,
-            do_sample=True,
-            temperature=0.72,
-            top_p=0.90,
-            top_k=60,
-            repetition_penalty=1.35,
-            no_repeat_ngram_size=3,
-            num_return_sequences=min(req.num_sequences, 10),
-            pad_token_id=tokenizer.eos_token_id,
-        )
-
-    jokes = []
-    for seq in output:
-        raw = tokenizer.decode(seq, skip_special_tokens=True)
-        text = post_process(raw, prompt)
-        if not is_bad_joke(text):
-            jokes.append(text)
-
-    # Filter out NSFW only if strict mode is ON and not in Adult mode
-    if req.strict_mode and style_key != "Adult":
-        jokes = [j for j in jokes if not contains_nsfw(j)]
-
-    if not jokes:
-        raise HTTPException(
-            status_code=503,
-            detail="Could not generate a good joke. Try a different topic or style.",
-        )
-
-    best = max(jokes, key=lambda j: score_joke(j, topic, style_key))
+@app.post("/api/generate", response_model=JokeResponse)
+async def generate_joke(req: JokeRequest):
+    topic, style_key = _validate_request(req)
+    best = await asyncio.to_thread(
+        _generate_best_joke, topic, style_key, req.strict_mode, req.num_sequences
+    )
     return JokeResponse(
         joke=best,
         reaction=random.choice(REACTIONS),
@@ -497,80 +651,97 @@ async def generate_joke(req: JokeRequest):
 
 @app.post("/api/generate-stream")
 async def generate_joke_stream(req: JokeRequest):
-    """
-    Streaming joke generation endpoint using Server-Sent Events.
-    Tokens appear in real-time as the model generates them (lowest perceived latency).
-    """
-    topic = req.topic.strip()
-    if not topic:
-        raise HTTPException(status_code=400, detail="Topic cannot be empty.")
+    topic, style_key = _validate_request(req)
 
-    style_key = req.style if req.style in STYLE_FEW_SHOTS else "Normal"
+    if active_backend == "gguf" and llm_gguf is not None:
+        messages = build_chat_messages(style_key, topic, req.strict_mode)
 
-    if req.strict_mode and style_key != "Adult" and contains_nsfw(topic):
-        raise HTTPException(status_code=422, detail="Inappropriate topic detected.")
+        async def gguf_token_generator():
+            loop = asyncio.get_running_loop()
+            queue: asyncio.Queue = asyncio.Queue()
 
-    prompt = build_prompt(style_key, topic)
-    input_ids = tokenizer.encode(prompt, return_tensors="pt").to(device)
+            def _produce():
+                try:
+                    stream_iter = llm_gguf.create_chat_completion(
+                        messages=messages,
+                        max_tokens=110,
+                        temperature=0.88,
+                        top_p=0.92,
+                        repeat_penalty=1.15,
+                        stream=True,
+                    )
+                    for chunk in stream_iter:
+                        token = chunk["choices"][0].get("delta", {}).get("content", "")
+                        if token:
+                            loop.call_soon_threadsafe(queue.put_nowait, ("token", token))
+                    loop.call_soon_threadsafe(queue.put_nowait, ("end", None))
+                except Exception as exc:
+                    loop.call_soon_threadsafe(queue.put_nowait, ("error", str(exc)))
 
-    streamer = TextIteratorStreamer(
-        tokenizer,
-        skip_prompt=True,
-        skip_special_tokens=True,
+            loop.run_in_executor(None, _produce)
+
+            collected = []
+            while True:
+                kind, value = await queue.get()
+                if kind == "token":
+                    collected.append(value)
+                    yield f"data: {json.dumps({'token': value})}\n\n"
+                elif kind == "error":
+                    raise RuntimeError(value)
+                else:
+                    break
+
+            formatted = format_setup_punchline("".join(collected))
+            if req.strict_mode and style_key != "Adult" and contains_nsfw(formatted):
+                formatted = await asyncio.to_thread(
+                    _generate_with_gguf, topic, style_key, req.strict_mode
+                )
+            done_payload = json.dumps({
+                "done": True,
+                "joke": formatted,
+                "reaction": random.choice(REACTIONS),
+            })
+            yield f"data: {done_payload}\n\n"
+
+        return StreamingResponse(
+            gguf_token_generator(),
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        )
+
+    # GPT-2 fallback path
+    best_joke = await asyncio.to_thread(
+        _generate_with_gpt2, topic, style_key, req.strict_mode, 4
     )
 
-    generation_kwargs = dict(
-        input_ids=input_ids,
-        streamer=streamer,
-        max_new_tokens=90,
-        do_sample=True,
-        temperature=0.72,
-        top_p=0.90,
-        top_k=60,
-        repetition_penalty=1.35,
-        no_repeat_ngram_size=3,
-        pad_token_id=tokenizer.eos_token_id,
-    )
-
-    # Run model.generate in a background thread so FastAPI stays non-blocking
-    thread = Thread(target=model.generate, kwargs=generation_kwargs)
-    thread.start()
-
-    async def token_generator():
-        """Yields SSE-formatted chunks as the model streams tokens."""
-        collected = []
-        for token in streamer:
-            collected.append(token)
-            # SSE format: data: <payload>\n\n
-            payload = json.dumps({"token": token})
-            yield f"data: {payload}\n\n"
-            await asyncio.sleep(0)  # yield control back to event loop
-        # Send final [DONE] event with full joke for post-processing
-        full_text = "".join(collected)
-        full_text = post_process(full_text, prompt)
-        done_payload = json.dumps({"done": True, "joke": full_text, "reaction": random.choice(REACTIONS)})
+    async def gpt2_token_generator():
+        for chunk in re.findall(r"\S+\s*", best_joke):
+            yield f"data: {json.dumps({'token': chunk})}\n\n"
+            await asyncio.sleep(0.02)
+        done_payload = json.dumps({
+            "done": True,
+            "joke": best_joke,
+            "reaction": random.choice(REACTIONS),
+        })
         yield f"data: {done_payload}\n\n"
 
     return StreamingResponse(
-        token_generator(),
+        gpt2_token_generator(),
         media_type="text/event-stream",
-        headers={
-            "Cache-Control": "no-cache",
-            "X-Accel-Buffering": "no",
-        },
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
     )
 
 
 @app.get("/api/health")
 async def health():
-    """Health check."""
     return {
         "status": "ok",
-        "model": "GPT-2 Medium (fine-tuned)",
+        "backend": active_backend,
+        "model": active_model_name or "Loading",
         "device": device.upper(),
-        "model_dir": MODEL_DIR,
+        "gguf_repo": GGUF_REPO_ID,
+        "gguf_file": GGUF_FILENAME,
         "huggingface_id": HUGGINGFACE_MODEL_ID,
-        "huggingface_url": f"https://huggingface.co/{HUGGINGFACE_MODEL_ID}",
     }
 
 
@@ -580,4 +751,3 @@ async def health():
 _frontend_dist = Path(__file__).parent / "frontend" / "dist"
 if _frontend_dist.exists():
     app.mount("/", StaticFiles(directory=_frontend_dist, html=True), name="frontend")
-

@@ -1,0 +1,231 @@
+"""
+Hugging Face Spaces (Gradio + ZeroGPU) entry point.
+Runs huihui-ai/Qwen2.5-3B-Instruct-abliterated on ZeroGPU (@spaces.GPU),
+mounts Gradio at /gradio, and serves the React SPA + FastAPI API on port 7860.
+"""
+
+import os
+import re
+import json
+import random
+import asyncio
+from pathlib import Path
+
+os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+
+try:
+    import spaces
+    HAS_SPACES = True
+except ImportError:
+    HAS_SPACES = False
+
+    class _SpacesFallback:
+        @staticmethod
+        def GPU(*d_args, **d_kwargs):
+            def decorator(fn):
+                return fn
+            if d_args and callable(d_args[0]):
+                return d_args[0]
+            return decorator
+
+    spaces = _SpacesFallback()
+
+import torch
+import gradio as gr
+import uvicorn
+from fastapi import FastAPI, HTTPException
+from fastapi.responses import StreamingResponse
+from fastapi.staticfiles import StaticFiles
+from fastapi.middleware.cors import CORSMiddleware
+from transformers import AutoModelForCausalLM, AutoTokenizer
+
+import main as core
+
+# ---------------------------------------------------------------------------
+# Model Setup (loaded on CPU at startup; moved to CUDA inside @spaces.GPU)
+# ---------------------------------------------------------------------------
+ZEROGPU_MODEL_ID = os.getenv(
+    "ZEROGPU_MODEL_ID", "huihui-ai/Qwen2.5-3B-Instruct-abliterated"
+)
+
+core._KAGGLE_SAMPLE_JOKES = core._load_kaggle_samples()
+
+print(f"[zerogpu] Loading tokenizer & model weights for {ZEROGPU_MODEL_ID}...")
+tokenizer = AutoTokenizer.from_pretrained(ZEROGPU_MODEL_ID, use_fast=True)
+if tokenizer.pad_token_id is None:
+    tokenizer.pad_token_id = tokenizer.eos_token_id
+
+load_dtype = torch.bfloat16 if torch.cuda.is_available() or HAS_SPACES else torch.float32
+model = AutoModelForCausalLM.from_pretrained(
+    ZEROGPU_MODEL_ID,
+    torch_dtype=load_dtype,
+)
+model.eval()
+print(f"[zerogpu] Weights loaded ({ZEROGPU_MODEL_ID}).")
+
+
+@spaces.GPU(duration=30)
+def _run_gpu_generation(topic: str, style_key: str, strict_mode: bool) -> str:
+    """Execute inference on ZeroGPU (or local CPU/CUDA fallback)."""
+    target_device = "cuda" if torch.cuda.is_available() else "cpu"
+    if next(model.parameters()).device.type != target_device:
+        model.to(target_device)
+
+    messages = core.build_chat_messages(style_key, topic, strict_mode)
+    prompt_text = tokenizer.apply_chat_template(
+        messages, tokenize=False, add_generation_prompt=True
+    )
+    inputs = tokenizer(prompt_text, return_tensors="pt").to(target_device)
+
+    raw = ""
+    for _ in range(2):
+        with torch.inference_mode():
+            output = model.generate(
+                **inputs,
+                max_new_tokens=110,
+                min_new_tokens=12,
+                do_sample=True,
+                temperature=0.88,
+                top_p=0.92,
+                repetition_penalty=1.15,
+                pad_token_id=tokenizer.pad_token_id,
+            )
+        gen_ids = output[0][inputs["input_ids"].shape[1]:]
+        raw = tokenizer.decode(gen_ids, skip_special_tokens=True).strip()
+        formatted = core.format_setup_punchline(raw)
+        if strict_mode and style_key != "Adult" and core.contains_nsfw(formatted):
+            continue
+        if not core.is_bad_joke(formatted, require_punchline=True):
+            return formatted
+
+    return core.format_setup_punchline(raw)
+
+
+def _generate_or_raise(topic: str, style_key: str, strict_mode: bool) -> str:
+    joke = _run_gpu_generation(topic, style_key, strict_mode)
+    if not joke:
+        raise HTTPException(
+            status_code=503,
+            detail="Could not generate a good joke. Try a different topic or style.",
+        )
+    return joke
+
+
+# ---------------------------------------------------------------------------
+# FastAPI App & API Routes
+# ---------------------------------------------------------------------------
+api = FastAPI(
+    title="Joke Studio API (ZeroGPU)",
+    description="Uncensored 3B Llama-3.2 joke generator running on Hugging Face ZeroGPU",
+    version="3.1.0",
+)
+
+api.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=False,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+
+@api.post("/api/generate", response_model=core.JokeResponse)
+async def generate_joke(req: core.JokeRequest):
+    topic, style_key = core._validate_request(req)
+    joke = await asyncio.to_thread(_generate_or_raise, topic, style_key, req.strict_mode)
+    return core.JokeResponse(
+        joke=joke,
+        reaction=random.choice(core.REACTIONS),
+        style=style_key,
+        topic=topic,
+        device="ZEROGPU" if HAS_SPACES else ("CUDA" if torch.cuda.is_available() else "CPU"),
+    )
+
+
+@api.post("/api/generate-stream")
+async def generate_joke_stream(req: core.JokeRequest):
+    topic, style_key = core._validate_request(req)
+    joke = await asyncio.to_thread(_generate_or_raise, topic, style_key, req.strict_mode)
+
+    async def token_generator():
+        for chunk in re.findall(r"\S+\s*", joke):
+            yield f"data: {json.dumps({'token': chunk})}\n\n"
+            await asyncio.sleep(0.015)
+        done_payload = json.dumps({
+            "done": True,
+            "joke": joke,
+            "reaction": random.choice(core.REACTIONS),
+        })
+        yield f"data: {done_payload}\n\n"
+
+    return StreamingResponse(
+        token_generator(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
+
+
+@api.get("/api/health")
+async def health():
+    return {
+        "status": "ok",
+        "backend": "zerogpu" if HAS_SPACES else "transformers",
+        "model": ZEROGPU_MODEL_ID,
+        "device": "ZEROGPU" if HAS_SPACES else ("CUDA" if torch.cuda.is_available() else "CPU"),
+    }
+
+
+# ---------------------------------------------------------------------------
+# Gradio Interface (mounted at /gradio so ZeroGPU registers @spaces.GPU)
+# ---------------------------------------------------------------------------
+def gradio_generate(topic: str, style: str, strict_mode: bool) -> str:
+    cleaned = (topic or "").strip()
+    if not cleaned:
+        return "Please enter a topic first."
+    style_key = style if style in core.STYLE_FEW_SHOTS else "Normal"
+    if strict_mode and style_key != "Adult" and core.contains_nsfw(cleaned):
+        return "Inappropriate topic detected while Safe Filter is enabled."
+    return _run_gpu_generation(cleaned, style_key, strict_mode)
+
+
+with gr.Blocks(title="Joke Studio — Gradio ZeroGPU") as demo:
+    gr.Markdown("# Joke Studio (ZeroGPU)")
+    gr.Markdown("Main React UI is served at `/`. Use this Gradio view directly if needed.")
+    with gr.Row():
+        topic_in = gr.Textbox(label="Topic", placeholder="e.g. gym culture, job interviews...")
+        style_in = gr.Dropdown(
+            choices=list(core.STYLE_FEW_SHOTS.keys()),
+            value="Normal",
+            label="Style",
+        )
+        strict_in = gr.Checkbox(value=False, label="Safe Content Filter")
+    run_btn = gr.Button("Generate Joke", variant="primary")
+    joke_out = gr.Textbox(label="Generated Joke", lines=4)
+    run_btn.click(fn=gradio_generate, inputs=[topic_in, style_in, strict_in], outputs=joke_out)
+
+
+app = gr.mount_gradio_app(api, demo, path="/gradio", ssr_mode=False)
+
+# Serve built React SPA at root (must be mounted LAST)
+_frontend_dist = Path(__file__).parent / "frontend" / "dist"
+if _frontend_dist.exists():
+    app.mount("/", StaticFiles(directory=_frontend_dist, html=True), name="frontend")
+
+
+if __name__ == "__main__":
+    # Trigger a throwaway local launch so ZeroGPU registers @spaces.GPU before uvicorn starts
+    if HAS_SPACES:
+        try:
+            demo.launch(
+                prevent_thread_lock=True,
+                server_name="127.0.0.1",
+                server_port=7861,
+                quiet=True,
+                show_error=False,
+                ssr_mode=False,
+            )
+        except Exception as exc:
+            print(f"[zerogpu] Throwaway launch notice: {exc}", flush=True)
+
+    port = int(os.getenv("PORT", "7860"))
+    uvicorn.run(app, host="0.0.0.0", port=port, reload=False)

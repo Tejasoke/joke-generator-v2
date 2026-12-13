@@ -18,11 +18,11 @@ fine-tuned-gpt2/
 *.bin
 *.pt
 *.csv
+!Filter_Joke.csv
 
-# Node & Frontend builds
+# Node & Frontend builds (keep frontend/dist tracked for Hugging Face Gradio Space)
 node_modules/
 frontend/node_modules/
-frontend/dist/
 
 # OS & IDE
 .DS_Store
