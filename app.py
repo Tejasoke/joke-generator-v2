@@ -45,30 +45,22 @@ from fastapi.staticfiles import StaticFiles
 from fastapi.middleware.cors import CORSMiddleware
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
-try:
-    from transformers import BitsAndBytesConfig
-    HAS_BNB = True
-except ImportError:
-    BitsAndBytesConfig = None
-    HAS_BNB = False
-
 import main as core
 
 # ---------------------------------------------------------------------------
-# Model Setup (8B 4-bit on ZeroGPU, with automatic 3B / GPT-2 fallbacks)
+# Model Setup (fast-loading 3B uncensored on ZeroGPU, plus optional Groq 70B)
 # ---------------------------------------------------------------------------
 GROQ_API_KEY = os.getenv("GROQ_API_KEY", "").strip()
 GROQ_MODEL = os.getenv("GROQ_MODEL", "llama-3.3-70b-versatile")
 
 DEFAULT_CANDIDATE_MODELS = [
-    ("dphn/Dolphin3.0-Llama3.1-8B", True),
-    ("dphn/Dolphin3.0-Llama3.2-3B", False),
-    ("Qwen/Qwen2.5-3B-Instruct", False),
-    ("tejasoke/joke-generator-gpt2", False),
+    "dphn/Dolphin3.0-Llama3.2-3B",
+    "Qwen/Qwen2.5-3B-Instruct",
+    "tejasoke/joke-generator-gpt2",
 ]
 _env_model = os.getenv("ZEROGPU_MODEL_ID", "").strip()
 CANDIDATE_MODELS = (
-    [(_env_model, "8b" in _env_model.lower())] + [c for c in DEFAULT_CANDIDATE_MODELS if c[0] != _env_model]
+    [_env_model] + [m for m in DEFAULT_CANDIDATE_MODELS if m != _env_model]
     if _env_model
     else DEFAULT_CANDIDATE_MODELS
 )
@@ -77,39 +69,21 @@ load_dtype = torch.bfloat16 if torch.cuda.is_available() or HAS_SPACES else torc
 tokenizer = None
 model = None
 ZEROGPU_MODEL_ID = ""
-USING_4BIT = False
 
 if not GROQ_API_KEY:
-    for candidate_id, use_4bit in CANDIDATE_MODELS:
+    for candidate_id in CANDIDATE_MODELS:
         try:
-            print(f"[zerogpu] Loading tokenizer & weights for {candidate_id} (4bit={use_4bit})...")
+            print(f"[zerogpu] Loading tokenizer & weights for {candidate_id}...")
             tok = AutoTokenizer.from_pretrained(candidate_id, use_fast=True)
             if tok.pad_token_id is None:
                 tok.pad_token_id = tok.eos_token_id
 
-            if use_4bit and HAS_BNB and (torch.cuda.is_available() or HAS_SPACES):
-                bnb_cfg = BitsAndBytesConfig(
-                    load_in_4bit=True,
-                    bnb_4bit_quant_type="nf4",
-                    bnb_4bit_use_double_quant=True,
-                    bnb_4bit_compute_dtype=torch.bfloat16,
-                )
-                mdl = AutoModelForCausalLM.from_pretrained(
-                    candidate_id,
-                    quantization_config=bnb_cfg,
-                    device_map="cuda",
-                    torch_dtype=torch.bfloat16,
-                )
-                USING_4BIT = True
-            else:
-                mdl = AutoModelForCausalLM.from_pretrained(candidate_id, torch_dtype=load_dtype)
-                USING_4BIT = False
-
+            mdl = AutoModelForCausalLM.from_pretrained(candidate_id, torch_dtype=load_dtype)
             mdl.eval()
             tokenizer = tok
             model = mdl
             ZEROGPU_MODEL_ID = candidate_id
-            print(f"[zerogpu] Weights loaded ({ZEROGPU_MODEL_ID}, 4bit={USING_4BIT}).")
+            print(f"[zerogpu] Weights loaded ({ZEROGPU_MODEL_ID}).")
             break
         except Exception as exc:
             print(f"[zerogpu] Skipping {candidate_id}: {exc}")
@@ -121,11 +95,9 @@ else:
     print(f"[zerogpu] Using Groq API ({GROQ_MODEL}) with zero ZeroGPU quota usage.")
 
 
-@spaces.GPU(duration=10)
-def _run_gpu_generation(topic: str, style_key: str, strict_mode: bool) -> str:
-    """Execute inference on ZeroGPU (or local CPU/CUDA fallback)."""
+def _infer_local_or_cuda(topic: str, style_key: str, strict_mode: bool) -> str:
     target_device = "cuda" if torch.cuda.is_available() else "cpu"
-    if not USING_4BIT and next(model.parameters()).device.type != target_device:
+    if next(model.parameters()).device.type != target_device:
         model.to(target_device)
 
     if getattr(tokenizer, "chat_template", None):
@@ -153,6 +125,12 @@ def _run_gpu_generation(topic: str, style_key: str, strict_mode: bool) -> str:
     gen_ids = output[0][inputs["input_ids"].shape[1]:]
     raw = tokenizer.decode(gen_ids, skip_special_tokens=True).strip()
     return core.format_setup_punchline(raw)
+
+
+@spaces.GPU(duration=8)
+def _run_gpu_generation(topic: str, style_key: str, strict_mode: bool) -> str:
+    """Execute inference on ZeroGPU (or local CPU/CUDA fallback)."""
+    return _infer_local_or_cuda(topic, style_key, strict_mode)
 
 
 def _run_groq_generation(topic: str, style_key: str, strict_mode: bool) -> str:
@@ -288,6 +266,7 @@ async def health():
 # ---------------------------------------------------------------------------
 # Gradio Interface (mounted at /gradio so ZeroGPU registers @spaces.GPU)
 # ---------------------------------------------------------------------------
+@spaces.GPU(duration=8)
 def gradio_generate(topic: str, style: str, strict_mode: bool) -> str:
     cleaned = (topic or "").strip()
     if not cleaned:
@@ -295,7 +274,9 @@ def gradio_generate(topic: str, style: str, strict_mode: bool) -> str:
     style_key = style if style in core.STYLE_FEW_SHOTS else "Normal"
     if strict_mode and style_key != "Adult" and core.contains_nsfw(cleaned):
         return "Inappropriate topic detected while Safe Filter is enabled."
-    return _generate_or_raise(cleaned, style_key, strict_mode)
+    if GROQ_API_KEY:
+        return _run_groq_generation(cleaned, style_key, strict_mode)
+    return _infer_local_or_cuda(cleaned, style_key, strict_mode)
 
 
 with gr.Blocks(title="Joke Studio — Gradio ZeroGPU") as demo:
