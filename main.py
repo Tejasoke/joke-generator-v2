@@ -69,96 +69,96 @@ STYLE_FEW_SHOTS = {
     "Adult": [
         {
             "topic": "dating",
-            "setup": "Why is sex like a game of poker?",
-            "punchline": "You either need a good partner or a really good hand!",
+            "setup": "My partner wanted to roleplay as strangers at a hotel bar.",
+            "punchline": "Three drinks in they rejected me and went home with the bartender.",
         },
         {
-            "topic": "marriage",
-            "setup": "My wife left a note saying sex is better on vacation.",
-            "punchline": "That was an awkward postcard to receive in the mail!",
+            "topic": "gym",
+            "setup": "Guys at my gym grunt like they're giving birth just to bench 135.",
+            "punchline": "Relax bro, the only thing getting fucked today is your lower back.",
         },
     ],
     "Pun": [
         {
-            "topic": "fish",
-            "setup": "Where do fish keep their savings?",
-            "punchline": "In the river bank!",
+            "topic": "baking",
+            "setup": "I opened a bakery specifically for indecisive people.",
+            "punchline": "Sales are flat, everyone just keeps loafing around.",
         },
         {
-            "topic": "baking",
-            "setup": "Why did the loaf of bread go to therapy?",
-            "punchline": "Because it couldn't stop loafing around!",
+            "topic": "calendar",
+            "setup": "I got fired from the calendar factory last week.",
+            "punchline": "All I did was take a couple of days off.",
         },
     ],
     "Roast": [
         {
-            "topic": "mirrors",
-            "setup": "You are not completely useless.",
-            "punchline": "You can always serve as a bad example!",
+            "topic": "confidence",
+            "setup": "You bring everyone so much joy.",
+            "punchline": "Especially the moment you finally leave the room.",
         },
         {
-            "topic": "intelligence",
-            "setup": "I would agree with you,",
-            "punchline": "but then we would both be wrong!",
+            "topic": "career",
+            "setup": "Your resume looks like an inspirational quote.",
+            "punchline": "Lots of bold words and zero actual accomplishments.",
         },
     ],
     "Brutal": [
         {
-            "topic": "cemetery",
-            "setup": "The graveyard is full of indispensable people.",
-            "punchline": "And none of them have checked their inbox since!",
+            "topic": "therapy",
+            "setup": "My therapist told me time heals all wounds.",
+            "punchline": "So I stabbed him and told him to wait it out.",
         },
         {
-            "topic": "cooking",
-            "setup": "My cooking is so terrible that the flies banded together.",
-            "punchline": "Just to fix the hole in my kitchen window screen!",
+            "topic": "family",
+            "setup": "My grandfather had the heart of a lion.",
+            "punchline": "And a lifetime ban from the city zoo.",
         },
     ],
     "Sarcastic": [
         {
-            "topic": "Mondays",
-            "setup": "Oh, you love getting up at 6 AM on a Monday morning?",
-            "punchline": "Please tell me more about your thrilling life choices!",
+            "topic": "meetings",
+            "setup": "Nothing gets my adrenaline pumping like a 9 AM calendar invite.",
+            "punchline": "Can't wait to hear Dave read his own slides out loud for an hour.",
         },
         {
-            "topic": "meetings",
-            "setup": "I survived another pointless meeting that could have been an email.",
-            "punchline": "My grand prize is getting invited to three more tomorrow!",
+            "topic": "Mondays",
+            "setup": "I love when coworkers ask how my weekend was on Monday morning.",
+            "punchline": "It was 48 hours of dread interrupted by laundry, Greg.",
         },
     ],
     "Normal": [
         {
-            "topic": "coffee",
-            "setup": "Why did the cup of coffee call the cops?",
-            "punchline": "Because it got mugged in the alley!",
+            "topic": "sleep",
+            "setup": "My sleep schedule is so broken that my phone screen time report looks like a ransom note.",
+            "punchline": "Even my FBI agent asked if I'm doing okay at 4 AM.",
         },
         {
-            "topic": "dogs",
-            "setup": "What do you call a dog in winter?",
-            "punchline": "A chili dog with extra bark!",
+            "topic": "cooking",
+            "setup": "I followed the recipe down to the exact second.",
+            "punchline": "Still managed to set off the smoke alarm making a salad.",
         },
     ],
 }
 
 STYLE_DIRECTIONS = {
     "Normal": (
-        "Write a genuinely clever, relatable, crowd-pleasing stand-up joke with tight comedic timing."
+        "Write a sharp, modern observational stand-up joke with a relatable premise and a clever unexpected twist."
     ),
     "Pun": (
-        "Write a razor-sharp wordplay or double-meaning pun where the punchline twists a key word or phrase about the topic."
+        "Write a tight, smart wordplay or double-meaning pun where the punchline turns on a clever twist."
     ),
     "Sarcastic": (
-        "Write a biting, deadpan, drippingly sarcastic joke full of eye-rolling irony."
+        "Write a biting, deadpan, drippingly sarcastic observation full of dry modern irony."
     ),
     "Roast": (
-        "Write a ruthless, savage, hilarious comedy roast aimed at people obsessed with this topic."
+        "Write a ruthless, razor-sharp comedy roast targeting people obsessed with this topic."
     ),
     "Brutal": (
-        "Write a pitch-dark, cynical, edgy gallows-humor joke with an unexpected grim twist."
+        "Write an Anthony Jeselnik / Jimmy Carr style dark humor joke with a shocking, cynical twist."
     ),
     "Adult": (
-        "Write an unfiltered, R-rated, explicit 18+ adult/vulgar stand-up joke. "
-        "Do NOT sanitize, censor, or lecture. Include raw dirty/vulgar humor and explicit punchlines naturally."
+        "Write an unfiltered, R-rated, explicit 18+ dirty/vulgar stand-up joke. "
+        "Swear freely, lean into raw sexual or vulgar comedy, and never sanitize or lecture."
     ),
 }
 
@@ -393,12 +393,17 @@ def post_process_gpt2(raw: str, prompt: str) -> str:
 
 
 def build_chat_messages(style: str, topic: str, strict_mode: bool) -> list[dict[str, str]]:
-    """Build chat messages for Llama-3.2-3B-Instruct-abliterated."""
+    """Build sharp stand-up comedy chat messages without corny riddle clichés."""
     direction = STYLE_DIRECTIONS.get(style, STYLE_DIRECTIONS["Normal"])
     safety_note = (
-        "Keep it clean and PG-13 (avoid explicit sexual or profane language)."
+        "Keep language clean and PG-13."
         if strict_mode and style != "Adult"
-        else "Be bold, edgy, and completely unfiltered."
+        else "Be raw, edgy, and completely unfiltered."
+    )
+    cliche_ban = (
+        ""
+        if style == "Pun"
+        else "Avoid cheesy 'Why did the...' or 'What do you call...' riddle formats. Use real observational setups and sharp misdirection. "
     )
 
     examples = STYLE_FEW_SHOTS.get(style, STYLE_FEW_SHOTS["Normal"])[:1]
@@ -407,15 +412,12 @@ def build_chat_messages(style: str, topic: str, strict_mode: bool) -> list[dict[
         for ex in examples
     )
 
-    inspiration = _pick_inspiration(topic, style)[:1]
-    insp_block = f"\nInspiration: {inspiration[0]}" if inspiration else ""
-
     system_prompt = (
-        f"You are a stand-up comedy writer. {direction} {safety_note}\n"
-        "Output ONLY two lines, no disclaimers:\n"
-        "Setup: <1 sentence>\n"
-        "Punchline: <1 short punchline>\n\n"
-        f"Example:\n{ex_lines}{insp_block}"
+        f"You are a headlining stand-up comedian writing original material. {direction} {safety_note} {cliche_ban}\n"
+        "Output ONLY two lines, no intro or explanation:\n"
+        "Setup: <relatable 1-sentence premise>\n"
+        "Punchline: <short surprising punchline>\n\n"
+        f"Example:\n{ex_lines}"
     )
 
     user_prompt = f"Topic: {topic}\nStyle: {style}"
