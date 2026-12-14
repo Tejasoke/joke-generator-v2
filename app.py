@@ -64,7 +64,7 @@ model.eval()
 print(f"[zerogpu] Weights loaded ({ZEROGPU_MODEL_ID}).")
 
 
-@spaces.GPU(duration=30)
+@spaces.GPU(duration=15)
 def _run_gpu_generation(topic: str, style_key: str, strict_mode: bool) -> str:
     """Execute inference on ZeroGPU (or local CPU/CUDA fallback)."""
     target_device = "cuda" if torch.cuda.is_available() else "cpu"
@@ -82,12 +82,14 @@ def _run_gpu_generation(topic: str, style_key: str, strict_mode: bool) -> str:
         with torch.inference_mode():
             output = model.generate(
                 **inputs,
-                max_new_tokens=110,
+                max_new_tokens=65,
                 min_new_tokens=12,
                 do_sample=True,
                 temperature=0.88,
                 top_p=0.92,
                 repetition_penalty=1.15,
+                stop_strings=["\n\n", "\nTopic:", "\nNote:"],
+                tokenizer=tokenizer,
                 pad_token_id=tokenizer.pad_token_id,
             )
         gen_ids = output[0][inputs["input_ids"].shape[1]:]
@@ -148,9 +150,11 @@ async def generate_joke_stream(req: core.JokeRequest):
     joke = await asyncio.to_thread(_generate_or_raise, topic, style_key, req.strict_mode)
 
     async def token_generator():
-        for chunk in re.findall(r"\S+\s*", joke):
+        words = re.findall(r"\S+\s*", joke)
+        for i in range(0, len(words), 3):
+            chunk = "".join(words[i:i + 3])
             yield f"data: {json.dumps({'token': chunk})}\n\n"
-            await asyncio.sleep(0.015)
+            await asyncio.sleep(0)
         done_payload = json.dumps({
             "done": True,
             "joke": joke,

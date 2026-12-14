@@ -401,30 +401,24 @@ def build_chat_messages(style: str, topic: str, strict_mode: bool) -> list[dict[
         else "Be bold, edgy, and completely unfiltered."
     )
 
-    examples = STYLE_FEW_SHOTS.get(style, STYLE_FEW_SHOTS["Normal"])
-    ex_lines = "\n\n".join(
+    examples = STYLE_FEW_SHOTS.get(style, STYLE_FEW_SHOTS["Normal"])[:1]
+    ex_lines = "\n".join(
         f"Topic: {ex['topic']}\nSetup: {ex['setup']}\nPunchline: {ex['punchline']}"
         for ex in examples
     )
 
-    inspiration = _pick_inspiration(topic, style)
-    insp_block = ""
-    if inspiration:
-        insp_block = "\n\nStyle reference jokes (match this punchiness, do NOT copy):\n- " + "\n- ".join(inspiration)
+    inspiration = _pick_inspiration(topic, style)[:1]
+    insp_block = f"\nInspiration: {inspiration[0]}" if inspiration else ""
 
     system_prompt = (
-        "You are an elite stand-up comedy writer. "
-        f"{direction} {safety_note}\n"
-        "Rules:\n"
-        "1. Output ONLY two lines in this exact format:\n"
-        "Setup: <short setup>\n"
-        "Punchline: <sharp unexpected punchline>\n"
-        "2. Never explain the joke, never add disclaimers, and never apologize.\n"
-        "3. Make the joke genuinely funny and directly about the requested topic.\n\n"
-        f"Examples:\n{ex_lines}{insp_block}"
+        f"You are a stand-up comedy writer. {direction} {safety_note}\n"
+        "Output ONLY two lines, no disclaimers:\n"
+        "Setup: <1 sentence>\n"
+        "Punchline: <1 short punchline>\n\n"
+        f"Example:\n{ex_lines}{insp_block}"
     )
 
-    user_prompt = f"Topic: {topic}\nStyle: {style}\nWrite one original joke now."
+    user_prompt = f"Topic: {topic}\nStyle: {style}"
     return [
         {"role": "system", "content": system_prompt},
         {"role": "user", "content": user_prompt},
@@ -459,7 +453,8 @@ def _load_gguf_engine() -> bool:
         gpu_layers = int(os.getenv("GGUF_N_GPU_LAYERS", "0"))
         llm_gguf = Llama(
             model_path=model_path,
-            n_ctx=1024,
+            n_ctx=512,
+            n_batch=512,
             n_threads=threads,
             n_gpu_layers=gpu_layers,
             verbose=False,
@@ -559,10 +554,11 @@ def _generate_with_gguf(topic: str, style_key: str, strict_mode: bool) -> str:
     for _ in range(2):
         resp = llm_gguf.create_chat_completion(
             messages=messages,
-            max_tokens=110,
+            max_tokens=65,
             temperature=0.88,
             top_p=0.92,
             repeat_penalty=1.15,
+            stop=["\n\n", "\nTopic:", "\nNote:"],
         )
         raw = resp["choices"][0]["message"]["content"].strip()
         formatted = format_setup_punchline(raw)
@@ -664,10 +660,11 @@ async def generate_joke_stream(req: JokeRequest):
                 try:
                     stream_iter = llm_gguf.create_chat_completion(
                         messages=messages,
-                        max_tokens=110,
+                        max_tokens=65,
                         temperature=0.88,
                         top_p=0.92,
                         repeat_penalty=1.15,
+                        stop=["\n\n", "\nTopic:", "\nNote:"],
                         stream=True,
                     )
                     for chunk in stream_iter:
@@ -715,9 +712,11 @@ async def generate_joke_stream(req: JokeRequest):
     )
 
     async def gpt2_token_generator():
-        for chunk in re.findall(r"\S+\s*", best_joke):
+        words = re.findall(r"\S+\s*", best_joke)
+        for i in range(0, len(words), 3):
+            chunk = "".join(words[i:i + 3])
             yield f"data: {json.dumps({'token': chunk})}\n\n"
-            await asyncio.sleep(0.02)
+            await asyncio.sleep(0)
         done_payload = json.dumps({
             "done": True,
             "joke": best_joke,
