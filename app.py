@@ -1,6 +1,6 @@
 """
 Hugging Face Spaces (Gradio + ZeroGPU) entry point.
-Runs huihui-ai/Qwen2.5-3B-Instruct-abliterated on ZeroGPU (@spaces.GPU),
+Runs dphn/Dolphin3.0-Llama3.2-3B (uncensored) on ZeroGPU (@spaces.GPU),
 mounts Gradio at /gradio, and serves the React SPA + FastAPI API on port 7860.
 """
 
@@ -44,24 +44,43 @@ import main as core
 # ---------------------------------------------------------------------------
 # Model Setup (loaded on CPU at startup; moved to CUDA inside @spaces.GPU)
 # ---------------------------------------------------------------------------
-ZEROGPU_MODEL_ID = os.getenv(
-    "ZEROGPU_MODEL_ID", "huihui-ai/Qwen2.5-3B-Instruct-abliterated"
+DEFAULT_CANDIDATE_MODELS = [
+    "dphn/Dolphin3.0-Llama3.2-3B",
+    "Qwen/Qwen2.5-3B-Instruct",
+    "tejasoke/joke-generator-gpt2",
+]
+_env_model = os.getenv("ZEROGPU_MODEL_ID", "").strip()
+CANDIDATE_MODELS = (
+    [_env_model] + [m for m in DEFAULT_CANDIDATE_MODELS if m != _env_model]
+    if _env_model
+    else DEFAULT_CANDIDATE_MODELS
 )
 
 core._KAGGLE_SAMPLE_JOKES = core._load_kaggle_samples()
 
-print(f"[zerogpu] Loading tokenizer & model weights for {ZEROGPU_MODEL_ID}...")
-tokenizer = AutoTokenizer.from_pretrained(ZEROGPU_MODEL_ID, use_fast=True)
-if tokenizer.pad_token_id is None:
-    tokenizer.pad_token_id = tokenizer.eos_token_id
-
 load_dtype = torch.bfloat16 if torch.cuda.is_available() or HAS_SPACES else torch.float32
-model = AutoModelForCausalLM.from_pretrained(
-    ZEROGPU_MODEL_ID,
-    torch_dtype=load_dtype,
-)
-model.eval()
-print(f"[zerogpu] Weights loaded ({ZEROGPU_MODEL_ID}).")
+tokenizer = None
+model = None
+ZEROGPU_MODEL_ID = ""
+
+for candidate_id in CANDIDATE_MODELS:
+    try:
+        print(f"[zerogpu] Loading tokenizer & weights for {candidate_id}...")
+        tok = AutoTokenizer.from_pretrained(candidate_id, use_fast=True)
+        if tok.pad_token_id is None:
+            tok.pad_token_id = tok.eos_token_id
+        mdl = AutoModelForCausalLM.from_pretrained(candidate_id, torch_dtype=load_dtype)
+        mdl.eval()
+        tokenizer = tok
+        model = mdl
+        ZEROGPU_MODEL_ID = candidate_id
+        print(f"[zerogpu] Weights loaded ({ZEROGPU_MODEL_ID}).")
+        break
+    except Exception as exc:
+        print(f"[zerogpu] Skipping {candidate_id}: {exc}")
+
+if model is None or tokenizer is None:
+    raise RuntimeError("Failed to load any candidate model on ZeroGPU startup.")
 
 
 @spaces.GPU(duration=15)
@@ -71,10 +90,13 @@ def _run_gpu_generation(topic: str, style_key: str, strict_mode: bool) -> str:
     if next(model.parameters()).device.type != target_device:
         model.to(target_device)
 
-    messages = core.build_chat_messages(style_key, topic, strict_mode)
-    prompt_text = tokenizer.apply_chat_template(
-        messages, tokenize=False, add_generation_prompt=True
-    )
+    if getattr(tokenizer, "chat_template", None):
+        messages = core.build_chat_messages(style_key, topic, strict_mode)
+        prompt_text = tokenizer.apply_chat_template(
+            messages, tokenize=False, add_generation_prompt=True
+        )
+    else:
+        prompt_text = core.build_gpt2_prompt(style_key, topic)
     inputs = tokenizer(prompt_text, return_tensors="pt").to(target_device)
 
     raw = ""

@@ -2,7 +2,7 @@
 title: Joke Studio
 emoji: 🎭
 colorFrom: indigo
-colorTo: slate
+colorTo: gray
 sdk: gradio
 sdk_version: 5.16.0
 app_file: app.py
@@ -11,7 +11,7 @@ pinned: false
 
 # Joke Studio — FastAPI + React + Uncensored 3B (ZeroGPU)
 
-An AI joke generator with real-time SSE streaming, powered by **FastAPI**, **React**, **Tailwind CSS v4**, and **Hugging Face ZeroGPU** running `huihui-ai/Qwen2.5-3B-Instruct-abliterated` (with a local Docker GGUF / GPT-2 fallback in `main.py`).
+An AI joke generator with real-time SSE streaming, powered by **FastAPI**, **React**, **Tailwind CSS v4**, and **Hugging Face ZeroGPU** running `dphn/Dolphin3.0-Llama3.2-3B` (with fallbacks to `Qwen/Qwen2.5-3B-Instruct` and `tejasoke/joke-generator-gpt2`).
 
 - **Creators**: Tejas Oke & Kartikey Singh
 
