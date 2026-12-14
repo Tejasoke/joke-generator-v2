@@ -9,15 +9,20 @@ import re
 import json
 import random
 import asyncio
+import threading
 from pathlib import Path
 
 os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
 
 try:
     import spaces
+    from spaces.zero.errors import ZeroGPUQuotaExceeded
     HAS_SPACES = True
 except ImportError:
     HAS_SPACES = False
+
+    class ZeroGPUQuotaExceeded(Exception):
+        pass
 
     class _SpacesFallback:
         @staticmethod
@@ -83,7 +88,7 @@ if model is None or tokenizer is None:
     raise RuntimeError("Failed to load any candidate model on ZeroGPU startup.")
 
 
-@spaces.GPU(duration=15)
+@spaces.GPU(duration=8)
 def _run_gpu_generation(topic: str, style_key: str, strict_mode: bool) -> str:
     """Execute inference on ZeroGPU (or local CPU/CUDA fallback)."""
     target_device = "cuda" if torch.cuda.is_available() else "cpu"
@@ -99,34 +104,50 @@ def _run_gpu_generation(topic: str, style_key: str, strict_mode: bool) -> str:
         prompt_text = core.build_gpt2_prompt(style_key, topic)
     inputs = tokenizer(prompt_text, return_tensors="pt").to(target_device)
 
-    raw = ""
-    for _ in range(2):
-        with torch.inference_mode():
-            output = model.generate(
-                **inputs,
-                max_new_tokens=65,
-                min_new_tokens=12,
-                do_sample=True,
-                temperature=0.88,
-                top_p=0.92,
-                repetition_penalty=1.15,
-                stop_strings=["\n\n", "\nTopic:", "\nNote:"],
-                tokenizer=tokenizer,
-                pad_token_id=tokenizer.pad_token_id,
-            )
-        gen_ids = output[0][inputs["input_ids"].shape[1]:]
-        raw = tokenizer.decode(gen_ids, skip_special_tokens=True).strip()
-        formatted = core.format_setup_punchline(raw)
-        if strict_mode and style_key != "Adult" and core.contains_nsfw(formatted):
-            continue
-        if not core.is_bad_joke(formatted, require_punchline=True):
-            return formatted
-
+    with torch.inference_mode():
+        output = model.generate(
+            **inputs,
+            max_new_tokens=65,
+            min_new_tokens=12,
+            do_sample=True,
+            temperature=0.88,
+            top_p=0.92,
+            repetition_penalty=1.15,
+            stop_strings=["\n\n", "\nTopic:", "\nNote:"],
+            tokenizer=tokenizer,
+            pad_token_id=tokenizer.pad_token_id,
+        )
+    gen_ids = output[0][inputs["input_ids"].shape[1]:]
+    raw = tokenizer.decode(gen_ids, skip_special_tokens=True).strip()
     return core.format_setup_punchline(raw)
 
 
+_cpu_fallback_lock = threading.Lock()
+
+
+def _run_cpu_gpt2_fallback(topic: str, style_key: str, strict_mode: bool) -> str:
+    """Unlimited CPU fallback when ZeroGPU daily quota is exceeded."""
+    with _cpu_fallback_lock:
+        if core.gpt2_model is None or core.gpt2_tokenizer is None:
+            core._load_gpt2_engine()
+    return core._generate_with_gpt2(topic, style_key, strict_mode, num_sequences=3)
+
+
 def _generate_or_raise(topic: str, style_key: str, strict_mode: bool) -> str:
-    joke = _run_gpu_generation(topic, style_key, strict_mode)
+    try:
+        joke = _run_gpu_generation(topic, style_key, strict_mode)
+        if strict_mode and style_key != "Adult" and core.contains_nsfw(joke):
+            joke = _run_gpu_generation(topic, style_key, strict_mode)
+    except ZeroGPUQuotaExceeded as quota_err:
+        print(f"[zerogpu] Quota reached, switching to CPU GPT-2 fallback: {quota_err}", flush=True)
+        try:
+            joke = _run_cpu_gpt2_fallback(topic, style_key, strict_mode)
+        except Exception as fallback_err:
+            raise HTTPException(
+                status_code=429,
+                detail="ZeroGPU quota exceeded. Log into Hugging Face for more quota or try again later.",
+            ) from fallback_err
+
     if not joke:
         raise HTTPException(
             status_code=503,
