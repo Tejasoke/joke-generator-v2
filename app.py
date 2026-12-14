@@ -34,7 +34,7 @@ import torch
 import gradio as gr
 import uvicorn
 from fastapi import FastAPI, HTTPException
-from fastapi.responses import StreamingResponse
+from fastapi.responses import FileResponse, RedirectResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.middleware.cors import CORSMiddleware
 from transformers import AutoModelForCausalLM, AutoTokenizer
@@ -230,12 +230,38 @@ with gr.Blocks(title="Joke Studio — Gradio ZeroGPU") as demo:
     run_btn.click(fn=gradio_generate, inputs=[topic_in, style_in, strict_in], outputs=joke_out)
 
 
-app = gr.mount_gradio_app(api, demo, path="/gradio", ssr_mode=False)
+_frontend_dist = Path(__file__).resolve().parent / "frontend" / "dist"
+_index_html = _frontend_dist / "index.html"
+print(f"[zerogpu] Frontend dist: {_frontend_dist} (index_exists={_index_html.exists()})", flush=True)
 
-# Serve built React SPA at root (must be mounted LAST)
-_frontend_dist = Path(__file__).parent / "frontend" / "dist"
-if _frontend_dist.exists():
-    app.mount("/", StaticFiles(directory=_frontend_dist, html=True), name="frontend")
+if (_frontend_dist / "assets").is_dir():
+    api.mount("/assets", StaticFiles(directory=_frontend_dist / "assets"), name="frontend-assets")
+
+
+@api.get("/")
+async def serve_root():
+    if _index_html.is_file():
+        return FileResponse(_index_html)
+    return RedirectResponse(url="/gradio")
+
+
+@api.get("/favicon.svg")
+async def serve_favicon():
+    fav = _frontend_dist / "favicon.svg"
+    if fav.is_file():
+        return FileResponse(fav, media_type="image/svg+xml")
+    raise HTTPException(status_code=404, detail="Not found")
+
+
+@api.get("/icons.svg")
+async def serve_icons():
+    icons = _frontend_dist / "icons.svg"
+    if icons.is_file():
+        return FileResponse(icons, media_type="image/svg+xml")
+    raise HTTPException(status_code=404, detail="Not found")
+
+
+app = gr.mount_gradio_app(api, demo, path="/gradio", ssr_mode=False)
 
 
 if __name__ == "__main__":
